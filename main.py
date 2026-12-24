@@ -10,8 +10,14 @@ from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes
 from TikTokLive import TikTokLiveClient
 from TikTokLive.client.errors import UserOfflineError
-from TikTokLive.events import EnvelopeEvent
+from TikTokLive.events import (
+    ConnectEvent,
+    DisconnectEvent,
+    EnvelopeEvent,
+    SuperFanBoxEvent,
+)
 
+load_dotenv()
 
 logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -33,17 +39,25 @@ class BotState:
         self.last_error = "Starting"
         self.notifications_sent = 0
         self.seen_event_ids: Set[str] = set()
+        self.pending_event_ids: Set[str] = set()
         self.seen_order: Deque[str] = deque(maxlen=2000)
 
-    def is_duplicate(self, event_id: str) -> bool:
-        if event_id in self.seen_event_ids:
+    def reserve_event(self, event_id: str) -> bool:
+        if event_id in self.seen_event_ids or event_id in self.pending_event_ids:
             return True
+        self.pending_event_ids.add(event_id)
+        return False
+
+    def finish_event(self, event_id: str, sent: bool) -> None:
+        self.pending_event_ids.discard(event_id)
+        if not sent:
+            return
+
         if len(self.seen_order) >= self.seen_order.maxlen:
             oldest = self.seen_order.popleft()
             self.seen_event_ids.discard(oldest)
         self.seen_event_ids.add(event_id)
         self.seen_order.append(event_id)
-        return False
 
 
 def envelope_event_id(event: EnvelopeEvent) -> str:
@@ -97,10 +111,21 @@ async def monitor_tiktok(
     live_url = f"https://www.tiktok.com/@{username}/live"
     client = TikTokLiveClient(unique_id=f"@{username}")
 
+    @client.on(ConnectEvent)
+    async def on_connect(_: ConnectEvent) -> None:
+        state.connected = True
+        state.last_error = "Connected"
+        logger.info("Connected to TikTok LIVE: @%s", username)
+
+    @client.on(DisconnectEvent)
+    async def on_disconnect(_: DisconnectEvent) -> None:
+        state.connected = False
+        state.last_error = "Disconnected"
+
     @client.on(EnvelopeEvent)
     async def on_envelope(event: EnvelopeEvent) -> None:
         event_id = envelope_event_id(event)
-        if state.is_duplicate(event_id):
+        if state.reserve_event(event_id):
             logger.info("Ignored duplicate EnvelopeEvent: %s", event_id)
             return
 
@@ -114,34 +139,46 @@ async def monitor_tiktok(
             f"{details}"
             f"LIVE: {live_url}"
         )
-        await application.bot.send_message(chat_id=chat_id, text=message)
-        state.notifications_sent += 1
-        logger.info("Sent EnvelopeEvent notification for @%s", username)
-
-    while True:
+        sent = False
         try:
-            task = await client.start(fetch_live_check=True)
-            state.connected = True
-            state.last_error = "Connected"
-            logger.info("Connected to TikTok LIVE: @%s", username)
-            await task
-        except UserOfflineError:
-            state.connected = False
-            state.last_error = "User is offline"
-            logger.info("TikTok account @%s is offline", username)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            state.connected = False
-            state.last_error = f"{type(exc).__name__}: {exc}"
-            logger.exception("TikTok monitor error")
+            await application.bot.send_message(chat_id=chat_id, text=message)
+            sent = True
+        finally:
+            state.finish_event(event_id, sent=sent)
 
-        await asyncio.sleep(poll_interval)
+        if sent:
+            state.notifications_sent += 1
+            logger.info("Sent EnvelopeEvent notification for @%s", username)
+
+    # TikTokLive dispatches this subclass by its own event name rather than
+    # dispatching it as EnvelopeEvent, so register both event types.
+    client.add_listener(SuperFanBoxEvent, on_envelope)
+
+    try:
+        while True:
+            try:
+                task = await client.start(fetch_live_check=True)
+                await task
+                state.connected = False
+                state.last_error = "Disconnected"
+            except UserOfflineError:
+                state.connected = False
+                state.last_error = "User is offline"
+                logger.info("TikTok account @%s is offline", username)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                state.connected = False
+                state.last_error = f"Error: {type(exc).__name__}"
+                logger.error("TikTok monitor error (%s)", type(exc).__name__)
+
+            await asyncio.sleep(poll_interval)
+    finally:
+        state.connected = False
+        await client.disconnect(close_client=True)
 
 
 async def async_main() -> None:
-    load_dotenv()
-
     token = required_env("TELEGRAM_BOT_TOKEN")
     chat_id_text = required_env("TELEGRAM_CHAT_ID")
     username = required_env("TIKTOK_USERNAME").lstrip("@").strip()
@@ -167,16 +204,17 @@ async def async_main() -> None:
     application.add_handler(CommandHandler("status", status_command))
 
     await application.initialize()
-    await application.start()
-    if application.updater is None:
-        raise RuntimeError("Telegram updater could not be initialized")
-    await application.updater.start_polling(drop_pending_updates=True)
-
     try:
+        await application.start()
+        if application.updater is None:
+            raise RuntimeError("Telegram updater could not be initialized")
+        await application.updater.start_polling(drop_pending_updates=True)
         await monitor_tiktok(application, username, chat_id, poll_interval, state)
     finally:
-        await application.updater.stop()
-        await application.stop()
+        if application.updater and application.updater.running:
+            await application.updater.stop()
+        if application.running:
+            await application.stop()
         await application.shutdown()
 
 
